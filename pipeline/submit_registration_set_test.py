@@ -415,8 +415,22 @@ def main():
                                     cornices, args.ir_target_nm, args.ir_band,
                                     args.ir_enhancement)
 
+    # Resolved up front, and shown even on --dry-run: a wrong cluster used to
+    # surface only as an sbatch error on every job. Same precedence as
+    # cluster.load_profile, restated only to say which tier decided.
+    if args.cluster:
+        cluster_source = '--cluster'
+    elif os.environ.get('EL_CLUSTER'):
+        cluster_source = '$EL_CLUSTER'
+    else:
+        cluster_source = ('the config\'s `active` key ($EL_CLUSTER is not '
+                          'set or not exported)')
+    profile = cluster.load_profile(args.cluster)
+
     print(f'root: {root}')
     print(f'run dir: {run_dir}')
+    print(f'cluster: {profile.name} (from {cluster_source}); partition '
+          f'{profile.cpu_partition}, account {profile.cpu_account}')
     print(f'\n{len(jobs)} cornice(s) to register:')
     for j in jobs:
         print(f'  {j["name"]:<16} {len(j["images"]):>3} photo(s)  '
@@ -437,7 +451,6 @@ def main():
     if shutil.which('sbatch') is None:
         sys.exit('sbatch not found; run this on a cluster login node')
 
-    profile = cluster.load_profile(args.cluster)
     # Forwarded by --export=ALL: the job reads its cluster from $EL_CLUSTER and
     # imports common/cluster through PYTHONPATH. It cannot find them by its own
     # location (SLURM runs a copy from its spool dir) or by its working
@@ -492,7 +505,16 @@ def main():
                                           'cornice': j['cornice'],
                                           'reason': f'sbatch failed: '
                                                     f'{proc.stderr.strip()}'})
-                continue
+                # Every job shares the partition, account, time and memory,
+                # so the rest would fail the same way. Stop and say so.
+                rest = jobs[jobs.index(j) + 1:]
+                for r in rest:
+                    record['skipped'].append({
+                        'scroll': r['scroll'], 'cornice': r['cornice'],
+                        'reason': 'not attempted: an earlier sbatch failed'})
+                print(f'  stopping: the remaining {len(rest)} job(s) share '
+                      f'these Slurm settings and would fail the same way')
+                break
             job_id = proc.stdout.strip().split(';')[0]
             print(f'  {j["name"]}: job {job_id}')
             record['queued'].append({'scroll': j['scroll'],
