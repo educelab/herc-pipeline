@@ -161,6 +161,21 @@ def test_empty_rotated_and_reoriented_tiles_are_excluded(tmp_path):
     assert 'x04y02: orientation tag 3' in excluded[2]
 
 
+def test_partly_copied_tile_is_excluded_not_fatal(tmp_path):
+    # Whole header, short strip: what an interrupted copy leaves. It must be
+    # excluded with the others, before conversion starts.
+    good = tmp_path / IR
+    cut = tmp_path / IR.replace('x01y02', 'x02y02')
+    write_raw_tiff(good, 4, 2, bytes(16))
+    write_raw_tiff(cut, 4, 2, bytes(16))
+    cut.write_bytes(cut.read_bytes()[:-5])
+    groups, problems, excluded = stage.collect(tmp_path, (4, 2))
+    assert problems == []
+    assert [t.stem for t in groups[('Cr04', '0850-40-a')]] == [
+        'Cr04_0850-40-a_x01y02']
+    assert len(excluded) == 1 and 'x02y02: truncated' in excluded[0]
+
+
 def test_grid_summary_counts_holes():
     tiles = [stage.parse(Path(IR.replace('x01y02', f'x0{x}y0{y}')))
              for x, y in [(1, 1), (2, 1), (1, 2)]]

@@ -180,6 +180,13 @@ def tiff_header(path: Path) -> TiffHeader:
     if h.strip_bytes != h.width * h.height * 2:
         raise ValueError(f'strip is {h.strip_bytes} bytes, not '
                          f'{h.width}x{h.height}x2')
+    # A partly copied file has a whole header and a short strip. Caught here,
+    # with the other exclusions, rather than in the conversion, where one such
+    # tile would stop every group still being staged.
+    size = path.stat().st_size
+    if size < h.strip_offset + h.strip_bytes:
+        raise ValueError(f'truncated: {size} bytes, the strip ends at '
+                         f'{h.strip_offset + h.strip_bytes}')
     return h
 
 
