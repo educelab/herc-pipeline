@@ -161,6 +161,21 @@ def test_empty_rotated_and_reoriented_tiles_are_excluded(tmp_path):
     assert 'x04y02: orientation tag 3' in excluded[2]
 
 
+def test_listed_rotated_tile_is_kept_and_turned(tmp_path, monkeypatch):
+    # Cr09's two Photoshop-rotated tiles are in UNROTATE by position.
+    assert stage.UNROTATE[('Cr09', '0900-LL-b', 4, 4)] == 3
+    monkeypatch.setattr(stage, 'UNROTATE', {('Cr04', '0850-40-a', 2, 2): 3,
+                                            ('Cr04', '0850-40-a', 3, 2): 3})
+    turned, fixed = (tmp_path / IR.replace('x01y02', f'x0{i}y02')
+                     for i in (2, 3))
+    write_raw_tiff(turned, 2, 4, bytes(16), compression=1)
+    write_raw_tiff(fixed, 4, 2, bytes(16))  # a corrected copy: left alone
+    groups, problems, excluded = stage.collect(tmp_path, (4, 2))
+    assert problems == [] and excluded == []
+    assert [(t.stem, t.turns) for t in groups[('Cr04', '0850-40-a')]] == [
+        ('Cr04_0850-40-a_x02y02', 3), ('Cr04_0850-40-a_x03y02', 0)]
+
+
 def test_partly_copied_tile_is_excluded_not_fatal(tmp_path):
     # Whole header, short strip: what an interrupted copy leaves. It must be
     # excluded with the others, before conversion starts.
@@ -339,6 +354,32 @@ def test_one_stretch_per_group_and_resume(tmp_path):
 
     assert 'current, skipping' in stage.stage_group(
         'Cr04', '0850-40-a', tiles, out)
+
+
+def test_turned_tile_is_staged_in_the_set_frame(tmp_path, monkeypatch):
+    np = pytest.importorskip('numpy')
+    monkeypatch.setattr(stage, 'UNROTATE', {('Cr04', '0850-40-a', 2, 1): 3})
+    src, out = tmp_path / 'src', tmp_path / 'out'
+    src.mkdir()
+    # A 48x32 (wide) scene; one tile stored as is, one turned 90 deg
+    # counter-clockwise, as Photoshop left Cr09's.
+    scene = np.arange(32 * 48, dtype=np.uint16).reshape(32, 48) * 40
+    for i, img in ((1, scene), (2, np.rot90(scene, 1))):
+        name = IR.replace('x01y02', f'x0{i}y01')
+        h, w = img.shape
+        write_raw_tiff(src / name, w, h,
+                       np.ascontiguousarray(img).astype('<u2').tobytes())
+    groups, _, excluded = stage.collect(src, (48, 32))
+    assert excluded == []
+    tiles = groups[('Cr04', '0850-40-a')]
+    assert 'turned back' in stage.stage_group('Cr04', '0850-40-a', tiles, out)
+    images = out / 'Cr04' / '0850-40-a' / 'images'
+    assert (_read_png(images / 'Cr04_0850-40-a_x02y01.png')
+            == _read_png(images / 'Cr04_0850-40-a_x01y01.png'))
+    record = json.loads((out / 'Cr04' / '0850-40-a' / 'stage.json').read_text())
+    assert record['unrotated'] == {'Cr04_0850-40-a_x02y01': 3}
+    assert record['size'] == [48, 32]
+    assert 'current' in stage.stage_group('Cr04', '0850-40-a', tiles, out)
 
 
 def test_png_is_readable_by_a_real_decoder(tmp_path):

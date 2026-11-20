@@ -63,10 +63,18 @@ They are in fact uncompressed, one strip each, so they are read here straight
 from the strip (:func:`read_tile`). That is also why the run must use the staged
 PNGs and never the originals.
 
-Tiles that cannot be used are *excluded* and listed, not fatal: an empty file
-(an incomplete copy), or a tile whose stored size is not the set's (two Cr09
-tiles are stored rotated, 2048x2032, and which way they were turned is not
-recorded). A group keeps its other tiles.
+Tiles that cannot be used are *excluded* and listed, not fatal: an empty or
+partly copied file, or a tile whose stored size is not the set's. A group keeps
+its other tiles.
+
+Two Cr09 ``0900(LL)b`` tiles, x04y04 and x04y05, were opened in Photoshop CS5
+in January 2019, turned 90 degrees counter-clockwise and saved again (2048x2032;
+the file records the software, not the turn). :data:`UNROTATE` turns them back,
+so they are staged rather than excluded. The direction was measured: turned 90
+degrees clockwise, each correlates at r 0.97-0.99 with the same grid position
+in 0900(40)b, 0950(40)b and 0900(LL)a, and at r -0.6-0.2 the other way. The
+resave moved no pixel value by more than 2 counts of 65535 (Photoshop's
+15-bit working depth), far below one step of the 8-bit staging.
 
 A tile whose orientation tag asks a reader to rotate or flip it is excluded
 too: staging copies the stored pixels and drops the tag, so it would be staged
@@ -111,6 +119,15 @@ FOCAL_WIDTHS = 2.5
 
 STAGE_VERSION = 1
 
+#: Tiles stored turned, as ``(cornice, group, x, y): k``: ``numpy.rot90(img,
+#: k)`` restores them (k=3 is 90 degrees clockwise). Measured, not guessed --
+#: see the module docstring. Applied only to a tile still stored with its
+#: width and height swapped, so a correctly oriented replacement is left alone.
+UNROTATE = {
+    ('Cr09', '0900-LL-b', 4, 4): 3,
+    ('Cr09', '0900-LL-b', 4, 5): 3,
+}
+
 
 class Tile(NamedTuple):
     source: Path
@@ -120,6 +137,7 @@ class Tile(NamedTuple):
     pass_: str     # 'a'
     x: int
     y: int
+    turns: int = 0  # numpy.rot90's k that restores the stored pixels
 
     @property
     def group(self) -> str:
@@ -204,6 +222,15 @@ def read_tile(path: Path):
         np.uint16)
 
 
+def tile_pixels(tile: Tile):
+    """A tile's pixels in the set's frame: :func:`read_tile`, turned back if
+    the tile is one of :data:`UNROTATE`."""
+    import numpy as np
+    img = read_tile(tile.source)
+    return np.ascontiguousarray(np.rot90(img, tile.turns)) if tile.turns \
+        else img
+
+
 def parse(path: Path) -> Optional[Tile]:
     m = TILE.match(path.name)
     if not m:
@@ -232,7 +259,8 @@ def collect(root: Path, size: Optional[Tuple[int, int]] = None
 
     With ``size`` (width, height), each tile's header is read too, and a tile
     that is empty, unreadable, or not that size is excluded -- listed, and left
-    out of its group.
+    out of its group -- unless :data:`UNROTATE` names it and turning it makes
+    it that size, when it is kept with its ``turns`` set.
     """
     groups: Dict[Tuple[str, str], List[Tile]] = {}
     problems: List[str] = []
@@ -251,7 +279,11 @@ def collect(root: Path, size: Optional[Tuple[int, int]] = None
         if size is not None:
             try:
                 h = tiff_header(p)
-                if (h.width, h.height) != size:
+                turns = UNROTATE.get(
+                    (tile.cornice, tile.group, tile.x, tile.y), 0)
+                if turns % 2 and (h.height, h.width) == size:
+                    tile = tile._replace(turns=turns)
+                elif (h.width, h.height) != size:
                     raise ValueError(f'stored {h.width}x{h.height}, the set '
                                      f'is {size[0]}x{size[1]}')
                 if h.orientation not in (None, 1):
@@ -330,18 +362,20 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
     record_path = gdir / 'stage.json'
     sources = {t.stem: str(t.source.resolve()) for t in tiles}
     mtimes = {t.stem: t.source.stat().st_mtime for t in tiles}
+    unrotated = {t.stem: t.turns for t in tiles if t.turns}
 
     if not force and record_path.exists():
         old = json.loads(record_path.read_text())
         if (old.get('version') == STAGE_VERSION
                 and old.get('sources') == sources
                 and old.get('mtimes') == mtimes
+                and old.get('unrotated', {}) == unrotated
                 and all((images / f'{s}.png').exists() for s in sources)):
             return f'{cornice} {group}: current, skipping'
 
     lows, highs, shape = [], [], None
     for t in tiles:
-        img = read_tile(t.source)
+        img = tile_pixels(t)
         if shape is None:
             shape = img.shape
         elif img.shape != shape:
@@ -362,7 +396,7 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
             old.unlink()
     scale = 255.0 / (hi - lo)
     for t in tiles:
-        img = read_tile(t.source).astype(np.float32)
+        img = tile_pixels(t).astype(np.float32)
         out = np.clip((img - lo) * scale + 0.5, 0, 255).astype(np.uint8)
         write_png(images / f'{t.stem}.png', out)
 
@@ -379,9 +413,13 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
         'grid': grid_summary(tiles),
         'sources': sources,
         'mtimes': mtimes,
+        # numpy.rot90's k applied to each turned-back tile (3: 90 deg clockwise)
+        'unrotated': unrotated,
         'excluded': excluded or [],
     }, indent=1))
     note = f', {len(excluded)} excluded' if excluded else ''
+    if unrotated:
+        note += f', {len(unrotated)} turned back'
     return (f'{cornice} {group}: {len(tiles)} tiles{note}, '
             f'stretch {lo:.0f}..{hi:.0f}')
 
