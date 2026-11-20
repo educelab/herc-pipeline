@@ -329,28 +329,36 @@ def _read_png(path: Path):
     return [list(row[1:]) for row in rows]
 
 
-def test_one_stretch_per_group_and_resume(tmp_path):
+def test_fixed_shift_keeps_the_full_range_and_resume(tmp_path):
     np = pytest.importorskip('numpy')
     src, out = tmp_path / 'src', tmp_path / 'out'
     src.mkdir()
     tiles = []
-    for i, level in enumerate((10000, 30000)):
+    # Mostly-background edge tiles beside one with dark papyrus: what raised a
+    # percentile stretch's black point and crushed the dark tile's papyrus.
+    for i, (level, background) in enumerate(((64 * 50, 8),
+                                             (64 * 400, 60), (64 * 400, 60))):
         img = np.full((64, 48), level, np.uint16)
-        img[:8] = 65472  # saturated background
+        img[:background] = 65472  # saturated background, the 10-bit white
+        img[-1, -1] = 0
         name = IR.replace('x01y02', f'x0{i + 1}y01')
         write_raw_tiff(src / name, 48, 64, img.astype('<u2').tobytes())
         tiles.append(stage.parse(src / name))
 
     line = stage.stage_group('Cr04', '0850-40-a', tiles, out)
-    assert '2 tiles' in line
+    assert '3 tiles' in line
     gdir = out / 'Cr04' / '0850-40-a'
-    assert json.loads((gdir / 'stage.json').read_text())['size'] == [48, 64]
+    record = json.loads((gdir / 'stage.json').read_text())
+    assert record['size'] == [48, 64]
+    assert record['shift'] == 8
     a = _read_png(gdir / 'images' / 'Cr04_0850-40-a_x01y01.png')
     b = _read_png(gdir / 'images' / 'Cr04_0850-40-a_x02y01.png')
     assert (len(a), len(a[0])) == (64, 48)
-    # One stretch for the group: the darker tile stays darker.
-    assert a[32][24] < b[32][24]
+    # v >> 8, whatever else is in the group: dark papyrus is not crushed.
+    assert a[32][24] == (64 * 50) >> 8 == 12
+    assert b[62][24] == (64 * 400) >> 8 == 100
     assert a[0][0] == b[0][0] == 255
+    assert a[-1][-1] == 0
 
     assert 'current, skipping' in stage.stage_group(
         'Cr04', '0850-40-a', tiles, out)

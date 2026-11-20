@@ -46,15 +46,16 @@ What it writes under ``--output``:
     start.cam                            starting K for every run (no EXIF focal)
     cornices.tsv                         per cornice: its reconstruction and mesh
     Cr04/0850-40-a/images/Cr04_0850-40-a_x01y01.png   8-bit, one per tile
-    Cr04/0850-40-a/stage.json            sources, stretch, so a re-run can skip it
+    Cr04/0850-40-a/stage.json            sources, shift, so a re-run can skip it
     registration_root/PHerc118-0850-40-a/
         ConstituentImages/Cr04/*.png     -> the staged tiles
         Registration/Cr04/*_IR940.obj    -> the cornice's mesh (+ .mtl, texture)
 
 Tiles are renamed to a stem with no ``+``/``()`` (it becomes a directory and
 file name all through the run's outputs); ``stage.json`` maps each back to its
-source. They are written as 8-bit PNG with one linear stretch per group, so
-tiles in a group stay comparable to each other. The calibrations are valid for
+source. They are written as 8-bit PNG by one fixed shift (:data:`SHIFT`), the
+same for every tile and group, so tiles stay comparable to each other and to the
+originals, with no part of the range clipped. The calibrations are valid for
 the original 16-bit TIFFs too: the pixel grid is unchanged.
 
 The source TIFFs declare ``Compression = 0``, which is not a TIFF compression
@@ -86,7 +87,6 @@ needs numpy, imported only then; the PNGs are written with ``zlib``.
 import argparse
 import json
 import re
-import statistics
 import struct
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -104,12 +104,17 @@ TILE = re.compile(
     r'\+(?P<band>[0-9]{4}|[A-Za-z]+)\((?P<filter>[A-Za-z0-9]+)\)'
     r'(?P<rest>.*)\.tiff?$', re.IGNORECASE)
 
-#: Percentiles of each tile that set its group's stretch: the group's black
-#: and white points are the median over its tiles of these.
-LOW_PCT, HIGH_PCT = 0.5, 99.5
-
-#: Every ``n``-th pixel along each axis is enough for the percentiles.
-SUBSAMPLE = 7
+#: A tile's 16-bit samples become 8-bit as ``v >> SHIFT``: the same fixed map
+#: ``pgs-retexture --bit-shift`` defaults to. The sensor is 10-bit, stored
+#: left-justified (every sample a multiple of 64, white at 65472), so this
+#: keeps its full range and drops only its two lowest bits.
+#:
+#: This was a per-group percentile stretch (0.5..99.5, median over tiles).
+#: Edge tiles are mostly saturated background with little papyrus, so their
+#: 0.5th percentile already sits well into the papyrus' tones, and the median
+#: raised the black point: on Cr01 0900-40-b to 21056, which crushed 6% of
+#: x01y05's papyrus to 0 and halved its mean (126 -> 66).
+SHIFT = 8
 
 #: A starting focal of this many image widths, when none is known (README,
 #: ``pgs-localize-set``'s *What you need*). Only a starting value: the joint
@@ -117,7 +122,7 @@ SUBSAMPLE = 7
 #: distortion either way.
 FOCAL_WIDTHS = 2.5
 
-STAGE_VERSION = 1
+STAGE_VERSION = 2  # 2: fixed SHIFT replaced the percentile stretch
 
 #: Tiles stored turned, as ``(cornice, group, x, y): k``: ``numpy.rot90(img,
 #: k)`` restores them (k=3 is 90 degrees clockwise). Measured, not guessed --
@@ -373,7 +378,13 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
                 and all((images / f'{s}.png').exists() for s in sources)):
             return f'{cornice} {group}: current, skipping'
 
-    lows, highs, shape = [], [], None
+    images.mkdir(parents=True, exist_ok=True)
+    # Clear tiles a previous staging wrote that are no longer in the group.
+    for old in images.glob('*.png'):
+        if old.stem not in sources:
+            old.unlink()
+    # stage.json is written last, so a group stopped here is restaged whole.
+    shape = None
     for t in tiles:
         img = tile_pixels(t)
         if shape is None:
@@ -381,24 +392,7 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
         elif img.shape != shape:
             raise ValueError(f'{cornice} {group}: {t.source.name} is '
                              f'{img.shape}, the group is {shape}')
-        sample = img[::SUBSAMPLE, ::SUBSAMPLE]
-        lo, hi = np.percentile(sample, [LOW_PCT, HIGH_PCT])
-        lows.append(float(lo))
-        highs.append(float(hi))
-    lo, hi = statistics.median(lows), statistics.median(highs)
-    if hi - lo < 1:
-        raise ValueError(f'{cornice} {group}: no dynamic range ({lo}..{hi})')
-
-    images.mkdir(parents=True, exist_ok=True)
-    # Clear tiles a previous staging wrote that are no longer in the group.
-    for old in images.glob('*.png'):
-        if old.stem not in sources:
-            old.unlink()
-    scale = 255.0 / (hi - lo)
-    for t in tiles:
-        img = tile_pixels(t).astype(np.float32)
-        out = np.clip((img - lo) * scale + 0.5, 0, 255).astype(np.uint8)
-        write_png(images / f'{t.stem}.png', out)
+        write_png(images / f'{t.stem}.png', (img >> SHIFT).astype(np.uint8))
 
     record_path.write_text(json.dumps({
         'version': STAGE_VERSION,
@@ -408,8 +402,7 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
         'filter': tiles[0].filter,
         'pass': tiles[0].pass_,
         'size': [int(shape[1]), int(shape[0])],
-        'stretch': {'low': lo, 'high': hi,
-                    'percentiles': [LOW_PCT, HIGH_PCT]},
+        'shift': SHIFT,
         'grid': grid_summary(tiles),
         'sources': sources,
         'mtimes': mtimes,
@@ -420,8 +413,7 @@ def stage_group(cornice: str, group: str, tiles: List[Tile], output: Path,
     note = f', {len(excluded)} excluded' if excluded else ''
     if unrotated:
         note += f', {len(unrotated)} turned back'
-    return (f'{cornice} {group}: {len(tiles)} tiles{note}, '
-            f'stretch {lo:.0f}..{hi:.0f}')
+    return f'{cornice} {group}: {len(tiles)} tiles{note}'
 
 
 def mesh_files(mesh: Path) -> List[Path]:
