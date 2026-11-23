@@ -75,8 +75,10 @@ STUB_NOTE = ('Placeholder written by pipeline_registration_set_test.py: no '
              'pgs-recon manifest was available for this plate.')
 
 
-def preflight(container, overlay, logger) -> None:
-    """Exit unless the container carries the view-set tools."""
+def preflight(container, overlay, logger, flags=()) -> None:
+    """Exit unless the container carries the view-set tools, and
+    ``pgs-localize-set`` accepts each of ``flags``. An older build would
+    otherwise refuse one only after the recon archive is unpacked."""
     code, out = container_exec(
         f'. {CONTAINER_VENV} 2>/dev/null; '
         f'command -v pgs-localize-set && command -v pgs-localize-joint',
@@ -87,6 +89,17 @@ def preflight(container, overlay, logger) -> None:
                      f'the byu-registration branch. Probe output:\n{out}')
         sys.exit(1)
     logger.info('view-set tools: ' + ', '.join(out.split()))
+    if not flags:
+        return
+    code, usage = container_exec(
+        f'. {CONTAINER_VENV} 2>/dev/null; pgs-localize-set --help',
+        container, overlay)
+    missing = [f for f in flags if f not in usage.split()]
+    if code != 0 or missing:
+        logger.error(f'{Path(container).name}\'s pgs-localize-set does not '
+                     f'accept {", ".join(missing) or "--help"}. Build the '
+                     f'pgs-recon image from a newer byu-registration commit.')
+        sys.exit(1)
 
 
 def read_json(path: Path, logger):
@@ -130,6 +143,17 @@ def main():
                          help='Hold K at --camera (a board-calibrated camera).')
     vs_args.add_argument('--focal-sweep', default=None, metavar='lo:hi:steps',
                          help='The focal cost curve\'s range, in pixels.')
+    vs_args.add_argument('--divergence-px', type=float, default=None,
+                         metavar='px',
+                         help='The joint adjustment\'s divergence gate: a '
+                              'view whose anchors reproject this much worse '
+                              'under the joint solve gets its mesh-only '
+                              'calibration instead. Default: '
+                              'pgs-localize-joint\'s (1). It has no "off"; '
+                              'a large value such as 100 disables it, which '
+                              'on PHerc 118 Cr02 took QA from 15 failing '
+                              'pairs to 3. Needs a container whose '
+                              'pgs-localize-set has the flag.')
     mask = vs_args.add_mutually_exclusive_group()
     mask.add_argument('--mask', type=Path, default=None,
                       help='Image whose zero pixels are never matched. '
@@ -223,7 +247,9 @@ def main():
 
     logger.info('loading apptainer')
     module('load', *reg._PROFILE.apptainer_modules)
-    preflight(pgs_container, pgs_overlay, logger)
+    preflight(pgs_container, pgs_overlay, logger,
+              flags=['--divergence-px'] if args.divergence_px is not None
+              else [])
 
     # Inputs from the PGS deliverables. The IR940 mesh is both the reference
     # every image is matched against and, by pgs-localize-set's default, the
@@ -329,6 +355,9 @@ def main():
         command.append('--fix-intrinsic')
     if args.focal_sweep:
         command += ['--focal-sweep', args.focal_sweep]
+    # `is not None`: 0 is a gate, not an omission.
+    if args.divergence_px is not None:
+        command += ['--divergence-px', str(args.divergence_px)]
     if args.mask is not None:
         command += ['--mask', str(args.mask.resolve())]
     elif args.vignette_mask:
