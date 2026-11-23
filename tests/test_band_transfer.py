@@ -124,6 +124,15 @@ def test_a_fixed_pattern_shared_by_unrelated_tiles_is_not_alignment():
     assert r['grade'] != 'ok'
 
 
+def test_a_restaged_tile_is_aligned_with_the_one_it_was_registered_from():
+    # Restaging remaps a tile's values (a stretch to a shift, clipping at
+    # both ends) and moves nothing: the alignment check must say so.
+    a = texture()
+    restaged = np.clip(a * 0.6 + 0.4, -1.0, 1.5)
+    r = bt.measure_alignment(a, restaged)
+    assert r['shift_px'] < 0.1 and r['grade'] == 'ok'
+
+
 def test_align_reads_staged_pngs(tmp_path):
     def png(name, img):
         path = tmp_path / name
@@ -160,3 +169,32 @@ def test_discover_queues_other_groups_of_the_same_pass(tmp_path):
 
     jobs, _ = submitter.discover(staged, '0950-40-a', runs, other_pass=True)
     assert {j['group'] for j in jobs} == {'0650-40-a', '0650-40-b'}
+
+
+def test_reference_group_is_retextured_through_its_own_cameras(tmp_path):
+    staged = tmp_path / 'staged'
+    for g in ('0950-40-a', '0650-40-a'):
+        d = staged / 'Cr04' / g / 'images'
+        d.mkdir(parents=True)
+        for xy in ('x01y01', 'x01y02'):  # x01y02: restaged, never localized
+            (d / f'Cr04_{g}_{xy}.png').write_bytes(b'')
+    runs = tmp_path / 'runs'
+    make_reference(runs / 'PHerc118-0950-40-a_Cr04', ['Cr04_0950-40-a_x01y01'])
+
+    jobs, _ = submitter.discover(staged, '0950-40-a', runs,
+                                 groups={'0950-40-a'}, include_reference=True)
+    assert [(j['group'], j['name'], j['n_pairs'], j['n_images'])
+            for j in jobs] == [('0950-40-a', 'PHerc118-0950-40-a_Cr04_retexture',
+                                1, 2)]
+    pairs, unpaired = bt.pair_tiles(jobs[0]['reference'],
+                                    sorted(jobs[0]['images'].glob('*.png')))
+    assert [(p['stem'], p['reference_stem']) for p in pairs] == [
+        ('Cr04_0950-40-a_x01y01', 'Cr04_0950-40-a_x01y01')]
+    assert len(unpaired) == 1 and 'x01y02' in unpaired[0]
+
+    # Not asked for, it is never queued; asked for, the others still are.
+    jobs, _ = submitter.discover(staged, '0950-40-a', runs)
+    assert [j['group'] for j in jobs] == ['0650-40-a']
+    jobs, _ = submitter.discover(staged, '0950-40-a', runs,
+                                 include_reference=True)
+    assert {j['group'] for j in jobs} == {'0950-40-a', '0650-40-a'}

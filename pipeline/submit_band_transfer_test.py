@@ -18,6 +18,16 @@ One job per (cornice, group) other than the reference group, named
 reference's pass (``a``/``b``) are queued: the other pass was a separate
 exposure, and may not share its camera.
 
+``--include-reference`` also queues the reference group itself, named
+``PHerc118-<group>_CrNN_retexture``: each of its staged tiles pairs with its
+own calibration. That retextures a reference group whose tiles were restaged
+-- a new 8-bit mapping, the same pixel grid -- without registering it again.
+``STAGED`` is then the new staging and ``--reference-runs`` the old runs; the
+alignment step compares each restaged tile with the PNG it was registered
+from, and should find no shift. A tile the old staging left out (and so the
+old run never localized) is listed as unpaired. Add ``--group <reference
+group>`` to queue only that.
+
 Always look at ``--dry-run`` first. Anything after ``--`` goes to every job
 (e.g. ``-- --check-only``).
 """
@@ -49,9 +59,14 @@ def reference_run(runs: Path, group: str, cornice: str) -> Path:
 
 
 def discover(staged: Path, reference_group: str, reference_runs: Path,
-             groups=None, cornices=None, other_pass=False):
+             groups=None, cornices=None, other_pass=False,
+             include_reference=False):
     """``(jobs, skipped)``: one job per band group to texture, and each
-    (cornice, group) left out with why."""
+    (cornice, group) left out with why.
+
+    With ``include_reference``, the reference group is queued too, named
+    ``..._retexture``: its staged tiles pair with their own registration.
+    """
     ref_match = GROUP.match(reference_group)
     if not ref_match:
         raise ValueError(f'{reference_group!r} is not a group like 0950-40-a')
@@ -65,7 +80,9 @@ def discover(staged: Path, reference_group: str, reference_runs: Path,
         for gdir in sorted(p for p in cdir.iterdir() if p.is_dir()):
             g = gdir.name
             m = GROUP.match(g)
-            if not m or g == reference_group or (groups and g not in groups):
+            itself = g == reference_group
+            if (not m or (itself and not include_reference)
+                    or (groups and g not in groups)):
                 continue
             if m['pass_'] != ref_match['pass_'] and not other_pass:
                 skipped.append((c, g, f'pass {m["pass_"]}, the reference is '
@@ -87,8 +104,9 @@ def discover(staged: Path, reference_group: str, reference_runs: Path,
                          'reference_qa': qa,
                          'images': gdir / 'images', 'n_images': len(images),
                          'n_pairs': len(pairs), 'unpaired': unpaired,
-                         'name': f'{SCROLL_PREFIX}{g}_{c}_via-'
-                                 f'{reference_group}'})
+                         'name': f'{SCROLL_PREFIX}{g}_{c}_retexture' if itself
+                                 else f'{SCROLL_PREFIX}{g}_{c}_via-'
+                                      f'{reference_group}'})
     return jobs, skipped
 
 
@@ -116,6 +134,11 @@ def main():
                         help='Only this cornice, e.g. Cr04 (repeatable)')
     parser.add_argument('--include-other-pass', action='store_true',
                         help='Also texture groups of the other pass')
+    parser.add_argument('--include-reference', action='store_true',
+                        help='Also retexture the reference group itself, from '
+                             'the staged tiles through its own calibrations: '
+                             'restaged tiles without registering again. With '
+                             '--group <reference group>, only that.')
     parser.add_argument('--pgs-container', type=Path, default=None,
                         help='Default: the container each reference ran with')
     parser.add_argument('--run-dir', type=Path, default=Path.cwd())
@@ -137,7 +160,8 @@ def main():
         jobs, skipped = discover(staged, args.reference_group, refs,
                                  set(args.group or []) or None,
                                  set(args.cornice or []) or None,
-                                 args.include_other_pass)
+                                 args.include_other_pass,
+                                 args.include_reference)
     except ValueError as e:
         sys.exit(str(e))
     profile = cluster.load_profile(args.cluster)

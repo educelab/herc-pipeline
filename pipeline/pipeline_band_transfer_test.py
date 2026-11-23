@@ -7,7 +7,8 @@
 
 ``--reference`` is a finished ``pipeline_registration_set_test.py`` run of one
 band group of a cornice. Each tile in ``--images`` (another band group of the
-same cornice) is paired with the reference tile at its grid position, then:
+same cornice, or the reference group itself, restaged) is paired with the
+reference tile at its grid position, then:
 
 1. **align**: the pair is compared by phase correlation (``band_transfer``)
    to check the camera did not move or refocus between the bands. Logged and
